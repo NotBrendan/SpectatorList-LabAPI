@@ -15,6 +15,7 @@ namespace SpectatorList
     {
         private readonly SpectatorListPlugin _plugin;
         private readonly HintBridge _hints;
+        private readonly HashSet<string> _optOutUserIds;
         private CoroutineHandle _tickHandle;
         private bool _eventsRegistered;
 
@@ -22,6 +23,7 @@ namespace SpectatorList
         {
             _plugin = plugin;
             _hints = new HintBridge();
+            _optOutUserIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         }
 
         private void LogDebug(string msg)
@@ -43,6 +45,7 @@ namespace SpectatorList
 
             PlayerEvents.Left += OnPlayerLeft;
             PlayerEvents.ChangedRole += OnPlayerChangedRole;
+            PlayerEvents.ChangedSpectator += OnChangedSpectator;
 
             if (Round.IsRoundInProgress)
                 StartLoop();
@@ -63,9 +66,11 @@ namespace SpectatorList
 
             PlayerEvents.Left -= OnPlayerLeft;
             PlayerEvents.ChangedRole -= OnPlayerChangedRole;
+            PlayerEvents.ChangedSpectator -= OnChangedSpectator;
 
             ClearAllPlayers();
             _hints.ResetAll();
+            _optOutUserIds.Clear();
         }
 
         private void StartLoop()
@@ -97,6 +102,7 @@ namespace SpectatorList
         private void OnRoundStarted()
         {
             _hints.ResetAll();
+            _hints.ResetProbe();
             StartLoop();
         }
 
@@ -132,11 +138,53 @@ namespace SpectatorList
                 return;
 
             Config cfg = _plugin.Config;
-            if (IsViewerHidden(ev.Player, cfg))
+            bool newHidden = ev.NewRole != null && cfg != null && cfg.HiddenForRoles != null && cfg.HiddenForRoles.Contains(ev.NewRole.RoleTypeId);
+            if (newHidden || IsViewerHidden(ev.Player, cfg))
                 _hints.Clear(ev.Player);
         }
 
-        private static bool IsViewerHidden(Player player, Config cfg)
+        private void OnChangedSpectator(PlayerChangedSpectatorEventArgs ev)
+        {
+            Config cfg = _plugin.Config;
+            if (cfg == null || !cfg.IsEnabled || !Round.IsRoundInProgress)
+                return;
+
+            float interval = Math.Max(0.5f, cfg.RefreshRate);
+            float fallbackDuration = Math.Max(1.0f, interval + 0.6f);
+
+            if (ev.OldTarget != null && !ev.OldTarget.IsDestroyed)
+                RefreshSinglePlayer(ev.OldTarget, cfg, fallbackDuration);
+            if (ev.NewTarget != null && !ev.NewTarget.IsDestroyed && ev.NewTarget != ev.OldTarget)
+                RefreshSinglePlayer(ev.NewTarget, cfg, fallbackDuration);
+        }
+
+        public bool TogglePlayerHidden(Player player, out bool nowHidden)
+        {
+            nowHidden = false;
+            if (player == null || player.IsDestroyed || string.IsNullOrEmpty(player.UserId))
+                return false;
+
+            if (_optOutUserIds.Contains(player.UserId))
+            {
+                _optOutUserIds.Remove(player.UserId);
+                nowHidden = false;
+                Config cfg = _plugin.Config;
+                if (cfg != null && cfg.IsEnabled && Round.IsRoundInProgress)
+                {
+                    float interval = Math.Max(0.5f, cfg.RefreshRate);
+                    RefreshSinglePlayer(player, cfg, Math.Max(1.0f, interval + 0.6f));
+                }
+            }
+            else
+            {
+                _optOutUserIds.Add(player.UserId);
+                nowHidden = true;
+                _hints.Clear(player);
+            }
+            return true;
+        }
+
+        private bool IsViewerHidden(Player player, Config cfg)
         {
             if (player == null || player.IsDestroyed || !player.IsReady)
                 return true;
@@ -145,6 +193,8 @@ namespace SpectatorList
             if (!player.IsAlive)
                 return true;
             if (player.IsOverwatchEnabled)
+                return true;
+            if (!string.IsNullOrEmpty(player.UserId) && _optOutUserIds.Contains(player.UserId))
                 return true;
 
             if (cfg != null)
@@ -184,7 +234,8 @@ namespace SpectatorList
             string raw = !string.IsNullOrEmpty(player.DisplayName) ? player.DisplayName : player.Nickname;
             if (string.IsNullOrEmpty(raw))
                 return "Player";
-            return raw.Replace("<", string.Empty).Replace(">", string.Empty).Trim();
+            string cleaned = raw.Replace("<", string.Empty).Replace(">", string.Empty).Trim();
+            return string.IsNullOrEmpty(cleaned) ? "Player" : cleaned;
         }
 
         private IEnumerator<float> TickLoop()
@@ -210,70 +261,73 @@ namespace SpectatorList
             }
         }
 
+        private void RefreshSinglePlayer(Player player, Config cfg, float fallbackDuration)
+        {
+            if (player == null || player.IsDestroyed || !player.IsReady)
+                return;
+
+            if (IsViewerHidden(player, cfg))
+            {
+                _hints.Clear(player);
+                return;
+            }
+
+            List<string> visibleNames = new List<string>();
+            List<Player> rawSpecs = player.CurrentSpectators;
+            if (rawSpecs != null && rawSpecs.Count > 0)
+            {
+                for (int i = 0; i < rawSpecs.Count; i++)
+                {
+                    Player spec = rawSpecs[i];
+                    if (!ShouldHideSpectator(player, spec, cfg))
+                        visibleNames.Add(SanitizeName(spec));
+                }
+            }
+
+            if (visibleNames.Count == 0)
+            {
+                if (cfg.ShowWhenEmpty && !string.IsNullOrEmpty(cfg.NoSpectatorsText))
+                    _hints.ShowOrUpdate(player, cfg.NoSpectatorsText, fallbackDuration, cfg);
+                else
+                    _hints.Clear(player);
+                return;
+            }
+
+            StringBuilder sb = new StringBuilder();
+            string header = !string.IsNullOrEmpty(cfg.HeaderText)
+                ? cfg.HeaderText.Replace("{count}", visibleNames.Count.ToString())
+                : string.Format("Spectators ({0})", visibleNames.Count);
+            sb.Append(header);
+
+            int max = cfg.MaxNamesShown > 0 ? cfg.MaxNamesShown : 8;
+            int shown = Math.Min(visibleNames.Count, max);
+            string lineFmt = !string.IsNullOrEmpty(cfg.PlayerLineFormat) ? cfg.PlayerLineFormat : "- {name}";
+
+            for (int i = 0; i < shown; i++)
+            {
+                sb.Append('\n');
+                sb.Append(lineFmt.Replace("{name}", visibleNames[i]));
+            }
+
+            int extra = visibleNames.Count - shown;
+            if (extra > 0)
+            {
+                sb.Append('\n');
+                string overFmt = !string.IsNullOrEmpty(cfg.OverflowFormat) ? cfg.OverflowFormat : "+{extra} more";
+                sb.Append(overFmt.Replace("{extra}", extra.ToString()));
+            }
+
+            _hints.ShowOrUpdate(player, sb.ToString(), fallbackDuration, cfg);
+        }
+
         private void RefreshAllPlayers(Config cfg, float fallbackDuration)
         {
             IEnumerable<Player> players = Player.ReadyList;
             if (players == null)
                 return;
 
-            List<string> visibleNames = new List<string>();
-            StringBuilder sb = new StringBuilder();
-
             foreach (Player player in players)
-            {
-                if (IsViewerHidden(player, cfg))
-                {
-                    _hints.Clear(player);
-                    continue;
-                }
-
-                visibleNames.Clear();
-                List<Player> rawSpecs = player.CurrentSpectators;
-                if (rawSpecs != null && rawSpecs.Count > 0)
-                {
-                    for (int i = 0; i < rawSpecs.Count; i++)
-                    {
-                        Player spec = rawSpecs[i];
-                        if (!ShouldHideSpectator(player, spec, cfg))
-                            visibleNames.Add(SanitizeName(spec));
-                    }
-                }
-
-                if (visibleNames.Count == 0)
-                {
-                    if (cfg.ShowWhenEmpty && !string.IsNullOrEmpty(cfg.NoSpectatorsText))
-                        _hints.ShowOrUpdate(player, cfg.NoSpectatorsText, fallbackDuration, cfg);
-                    else
-                        _hints.Clear(player);
-                    continue;
-                }
-
-                sb.Length = 0;
-                string header = !string.IsNullOrEmpty(cfg.HeaderText)
-                    ? cfg.HeaderText.Replace("{count}", visibleNames.Count.ToString())
-                    : string.Format("Spectators ({0})", visibleNames.Count);
-                sb.Append(header);
-
-                int max = cfg.MaxNamesShown > 0 ? cfg.MaxNamesShown : 8;
-                int shown = Math.Min(visibleNames.Count, max);
-                string lineFmt = !string.IsNullOrEmpty(cfg.PlayerLineFormat) ? cfg.PlayerLineFormat : "- {name}";
-
-                for (int i = 0; i < shown; i++)
-                {
-                    sb.Append('\n');
-                    sb.Append(lineFmt.Replace("{name}", visibleNames[i]));
-                }
-
-                int extra = visibleNames.Count - shown;
-                if (extra > 0)
-                {
-                    sb.Append('\n');
-                    string overFmt = !string.IsNullOrEmpty(cfg.OverflowFormat) ? cfg.OverflowFormat : "+{extra} more";
-                    sb.Append(overFmt.Replace("{extra}", extra.ToString()));
-                }
-
-                _hints.ShowOrUpdate(player, sb.ToString(), fallbackDuration, cfg);
-            }
+                RefreshSinglePlayer(player, cfg, fallbackDuration);
         }
     }
 }

@@ -24,6 +24,7 @@ $refs = @(
   'Mirror.dll',
   'YamlDotNet.dll',
   'NorthwoodLib.dll',
+  'CommandSystem.Core.dll',
   'Pooling.dll',
   'netstandard.dll'
 ) | ForEach-Object {
@@ -37,6 +38,7 @@ $sources = @(
   'Config.cs',
   'HintBridge.cs',
   'SpectatorHudManager.cs',
+  'SpectatorListCommand.cs',
   'SpectatorListPlugin.cs'
 ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
 

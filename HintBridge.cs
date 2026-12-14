@@ -37,6 +37,12 @@ namespace SpectatorList
             }
         }
 
+        public void ResetProbe()
+        {
+            if (!_hsmAvailable)
+                _resolved = false;
+        }
+
         private void EnsureResolved()
         {
             if (_resolved)
@@ -207,8 +213,10 @@ namespace SpectatorList
                 bool existingHide = (bool)_propHide.GetValue(hint, null);
                 int fontSize = cfg != null && cfg.FontSize > 0 ? cfg.FontSize : 20;
                 float yCoord = cfg != null ? cfg.YCoordinate : 140f;
+                int existingFontSize = _propFontSize != null ? (int)_propFontSize.GetValue(hint, null) : fontSize;
+                float existingYCoord = _propYCoord != null ? (float)_propYCoord.GetValue(hint, null) : yCoord;
 
-                if (!isNew && existingText == text && !existingHide)
+                if (!isNew && existingText == text && !existingHide && existingFontSize == fontSize && Math.Abs(existingYCoord - yCoord) < 0.01f)
                 {
                     _hsmActive.Add(player.PlayerId);
                     return true;
